@@ -53,23 +53,45 @@ Se verifica **antes** de descomprimir:
   `resources\app.asar`, y que la versión de `package.json` dentro del asar es la esperada.
 - Hasta aquí la instalación actual no se ha tocado; cualquier fallo solo borra `PulpLog.new`.
 
-### 5. Reemplazo (script externo)
+### 5. Reemplazo: el propio PulpLog hace de actualizador
 
-PulpLog escribe un script de PowerShell en `%TEMP%\PulpLog-update\apply.ps1`, lo lanza
-desacoplado (`spawn` con `detached`, `windowsHide`) y se cierra. El script:
+Sin scripts externos: PowerShell suele estar restringido por directiva, y un `.ps1` o `.cmd`
+solo sirve en Windows. El reemplazo lo hace **el `PulpLog.exe` de la versión nueva**, arrancado
+en un modo especial sin ventanas:
 
-1. Espera a que termine el PID de PulpLog (máx. 60 s; si no, aborta sin tocar nada).
-2. Renombra `PulpLog\` → `PulpLog.old\` y `PulpLog.new\` → `PulpLog\`. Renombrar en el mismo
-   volumen es atómico y reversible. Reintenta unos segundos si el antivirus retiene archivos.
-3. Copia desde `PulpLog.old\` lo que vive dentro de la carpeta portable: `logs\` y cualquier
-   archivo de usuario conocido.
-4. Abre el nuevo `PulpLog.exe` con `--updated-from=<versión anterior>`.
-5. Si en 30 s la nueva versión no confirma que arrancó (archivo marcador que escribe al estar
-   estable, reutilizando la guarda de sesión del arranque seguro), revierte: vuelve a renombrar
-   las carpetas y abre la versión anterior con un aviso.
-6. Si arrancó bien, borra `PulpLog.old\` y los temporales.
+```
+PulpLog.new\PulpLog.exe --pulplog-apply-update=<json con rutas, PID y versiones>
+```
+
+Al inicio de `main.js`, antes del bloqueo de instancia única y de crear ventanas, si existe ese
+argumento se ejecuta solo la rutina de reemplazo (Node puro: `fs`, `child_process`) y la app
+termina con `app.exit()`. Es el mismo código en Windows, macOS y Linux, se prueba con los tests
+de Node y no depende de que `ELECTRON_RUN_AS_NODE` esté habilitado (si en el futuro se
+desactiva ese fuse por seguridad, esto sigue funcionando).
+
+La versión antigua lanza ese proceso desacoplado (`spawn` con `detached`, `windowsHide`) y se
+cierra. El actualizador:
+
+1. Espera a que termine el PID de la versión antigua (máx. 60 s; si no, aborta sin tocar nada).
+2. Renombra `PulpLog\` → `PulpLog.old\` (la antigua ya no está en uso; renombrar en el mismo
+   volumen es atómico y reversible). Reintenta unos segundos si el antivirus retiene archivos.
+3. **Copia** `PulpLog.new\` → `PulpLog\` (`fs.cp` recursivo). Se copia en lugar de renombrar
+   porque el actualizador se ejecuta desde `PulpLog.new\` y Windows no deja renombrar una
+   carpeta con un ejecutable en uso.
+4. Copia desde `PulpLog.old\` lo que vive dentro de la carpeta portable: `logs\`.
+5. Abre `PulpLog\PulpLog.exe --updated-from=<versión anterior>` y espera hasta 30 s el marcador
+   de arranque estable (la guarda de sesión del arranque seguro).
+6. Si no llega o falló un paso anterior, revierte: borra la `PulpLog\` parcial, renombra
+   `PulpLog.old\` → `PulpLog\` y abre la versión anterior con un aviso.
+7. Si arrancó bien, termina. La versión nueva, ya estable, borra `PulpLog.old\` y `PulpLog.new\`.
+
+Si el proceso se interrumpe a mitad (corte de luz), al abrir cualquier versión se detecta
+`PulpLog.old\` sin una `PulpLog\` completa y se restaura.
 
 El nombre de la carpeta del usuario se respeta (no tiene por qué llamarse `PulpLog`).
+
+En Linux con AppImage es más simple todavía: el archivo en uso sí puede reemplazarse, así que el
+actualizador renombra el AppImage antiguo a `.old`, mueve el nuevo a su sitio y lo abre.
 
 ### 6. Datos
 
@@ -88,9 +110,10 @@ portable: no se tocan. Solo `logs\` vive junto al ejecutable y se copia en el pa
 | Riesgo | Mitigación |
 |---|---|
 | Antivirus o SmartScreen bloquean el renombrado o el `.exe` nuevo | reintentos, reversión, mensaje claro; a medio plazo firmar el código |
-| PowerShell restringido por directiva | lanzar con `-ExecutionPolicy Bypass -NoProfile`; si falla, script `.cmd` equivalente |
-| Corte de luz durante el renombrado | el script es idempotente: al reabrir, si existe `PulpLog.old` sin `PulpLog`, se restaura |
-| Ruta con espacios o caracteres no ASCII | rutas pasadas como argumentos, nunca interpoladas en el script |
+| Directivas que bloquean scripts (PowerShell, `.cmd`) | no se usan: actualiza el propio `PulpLog.exe` |
+| Corte de luz durante el reemplazo | al reabrir, si existe `PulpLog.old` sin una `PulpLog` completa, se restaura |
+| Ruta con espacios o caracteres no ASCII | rutas en JSON como argumento, sin pasar por una shell |
+| Un archivo `.exe` cualquiera invoca `--pulplog-apply-update` | el modo solo acepta rutas hermanas de su propia carpeta y un PID de PulpLog; las rutas se validan antes de tocar nada |
 | Dos copias portables en carpetas distintas | cada una se actualiza a sí misma |
 
 ## Publicación
@@ -111,9 +134,9 @@ En `docs/RELEASE.md`, después de preparar los zips:
 |---|---|---|
 | 1 | `portable.yml` en el release y en RELEASE.md | Baja |
 | 2 | Descarga, verificación y preparación de `PulpLog.new` | Media |
-| 3 | Script de reemplazo, relanzado y reversión | Media-alta |
+| 3 | Modo actualizador en `main.js`, relanzado y reversión | Media-alta |
 | 4 | Avisos tras actualizar o revertir, bitácora | Baja |
-| 5 | AppImage | Media |
+| 5 | AppImage (mismo actualizador) | Baja |
 
 ## Pruebas
 
